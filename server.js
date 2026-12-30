@@ -289,7 +289,7 @@ app.all('/api/h/:token', wrap((req, res) => {
 app.post('/api/me/password', wrap((req, res) => {
   auth(req);
   const { old, pass } = req.body || {};
-  if (typeof pass !== 'string' || pass.length < 6 || pass.length > 100) fail(400, 'הסיסמה החדשה חייבת להכיל לפחות 6 תווים');
+  if (typeof pass !== 'string' || pass.length < 8 || pass.length > 100) fail(400, 'הסיסמה החדשה חייבת להכיל לפחות 8 תווים');
   if (typeof old !== 'string' || !verify(old, req.user.pass)) fail(400, 'הסיסמה הנוכחית שגויה');
   db.prepare('update users set pass=? where id=?').run(hash(pass), req.user.id);
   db.prepare('delete from sessions where user_id=? and token<>?').run(req.user.id, req.sid);
@@ -303,7 +303,7 @@ app.post('/api/users', wrap((req, res) => {
   const { name: name0, user, pass } = req.body || {}, name = typeof name0 === 'string' ? clean(name0) : name0, uname = String(user || '').trim().toLowerCase();
   if (!str(name, 80) || !name.trim()) fail(400, 'חסר שם');
   if (!USERNAME.test(uname)) fail(400, 'שם משתמש: 3-32 תווים באנגלית, ספרות . _ -');
-  if (typeof pass !== 'string' || pass.length < 6) fail(400, 'סיסמה: לפחות 6 תווים');
+  if (typeof pass !== 'string' || pass.length < 8) fail(400, 'סיסמה: לפחות 8 תווים');
   if (db.prepare('select 1 from users where username=?').get(uname)) fail(409, 'שם המשתמש תפוס');
   const id = 'u' + rid(8), tpl = docs('plan').find(p => !p.owner);
   let plan = null;
@@ -336,7 +336,7 @@ app.post('/api/users/:id/password', wrap((req, res) => {
   if (!row) fail(404, 'מתאמן לא נמצא');
   let pass = (req.body || {}).pass;
   if (pass === undefined || pass === '') pass = crypto.randomBytes(5).toString('base64url');
-  if (typeof pass !== 'string' || pass.length < 6) fail(400, 'סיסמה: לפחות 6 תווים');
+  if (typeof pass !== 'string' || pass.length < 8) fail(400, 'סיסמה: לפחות 8 תווים');
   db.prepare('update users set pass=? where id=?').run(hash(pass), row.id);
   db.prepare('delete from sessions where user_id=?').run(row.id);
   res.json({ pass });
@@ -411,14 +411,35 @@ async function autoBackup(why) {
   } catch (e) { console.log('[backup] failed:', e.message); }
   bkBusy = false;
 }
+// optional: email the newest backup to the coach once a day (set RESEND_API_KEY and BACKUP_EMAIL on the server)
+async function mailBackup() {
+  const key = process.env.RESEND_API_KEY, to = process.env.BACKUP_EMAIL;
+  if (!key || !to) return;
+  try {
+    const last = db.prepare("select v from kv where k='last_mail'").get();
+    if (last && Date.now() - Number(last.v) < 20 * 3600e3) return;
+    const all = fs.existsSync(BK_DIR) ? fs.readdirSync(BK_DIR).filter(f => /^app-\d{4}-\d{2}-\d{2}\.db$/.test(f)).sort() : [];
+    if (!all.length) return;
+    const f = path.join(BK_DIR, all[all.length - 1]), size = fs.statSync(f).size;
+    if (size > 20 * 1024 * 1024) { console.log('[mail-backup] skipped, file is ' + Math.round(size / 1048576) + 'MB (limit 20MB)'); return; }
+    const r = await fetch('https://api.resend.com/emails', {
+      method: 'POST', signal: AbortSignal.timeout(60000),
+      headers: { Authorization: 'Bearer ' + key, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ from: process.env.BACKUP_FROM || 'DOR FIT <onboarding@resend.dev>', to: [to], subject: 'גיבוי DOR FIT ' + all[all.length - 1].slice(4, 14), text: 'מצורף גיבוי מלא של הנתונים. שמור אותו במקום בטוח. לשחזור: דף /restore בשרת.', attachments: [{ filename: 'dorfit-' + all[all.length - 1].slice(4, 14) + '.db', content: fs.readFileSync(f).toString('base64') }] })
+    });
+    if (!r.ok) { console.log('[mail-backup] failed: HTTP ' + r.status); return; }
+    db.prepare("insert into kv(k,v) values('last_mail',?) on conflict(k) do update set v=excluded.v").run(String(Date.now()));
+    console.log('[mail-backup] sent ' + path.basename(f) + ' · ' + Math.round(size / 1024) + 'KB');
+  } catch (e) { console.log('[mail-backup] failed:', e.message); }
+}
 db.exec("create table if not exists kv(k text primary key, v text not null)");
 setTimeout(() => {
   const r = db.prepare("select v from kv where k='last_backup'").get();
-  if (!r || Date.now() - Number(r.v) > 20 * 3600e3) autoBackup('startup');
+  (!r || Date.now() - Number(r.v) > 20 * 3600e3 ? autoBackup('startup') : Promise.resolve()).then(mailBackup);
 }, 20000);
 setInterval(() => {
   const r = db.prepare("select v from kv where k='last_backup'").get();
-  if (!r || Date.now() - Number(r.v) > 23 * 3600e3) autoBackup('daily');
+  (!r || Date.now() - Number(r.v) > 23 * 3600e3 ? autoBackup('daily') : Promise.resolve()).then(mailBackup);
 }, 3600e3);
 
 // ---------- AI assistant for the coach (drafts only, coach reviews everything) ----------
@@ -677,7 +698,12 @@ app.get('/.well-known/assetlinks.json', (req, res) => res.json([{ relation: ['de
 app.get('/restore', (req, res) => {
   res.set('Content-Type', 'text/html; charset=utf-8').send(`<!doctype html><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1"><title>שחזור</title><body dir=rtl style="font-family:sans-serif;background:#050a18;color:#fff;padding:24px;max-width:480px;margin:auto"><h2>שחזור מגיבוי</h2>${process.env.RESTORE_TOKEN ? '' : '<p style="color:#f66">השחזור כבוי (אין RESTORE_TOKEN בשרת)</p>'}<p>קוד שחזור:</p><input id=t style="width:100%;padding:12px;font-size:16px"><p>קובץ גיבוי (.db):</p><input id=f type=file accept=".db" style="width:100%"><button id=b style="margin-top:20px;width:100%;padding:14px;font-size:18px;border:0;border-radius:12px;background:#4dd0ff">שחזר</button><p id=m></p><script>b.onclick=async()=>{const x=f.files[0];if(!x){m.textContent='בחר קובץ';return}m.textContent='מעלה...';try{const r=await fetch('/api/restore',{method:'POST',headers:{'x-app':'1','x-restore-token':t.value.trim(),'Content-Type':'application/octet-stream'},body:x});const j=await r.json().catch(()=>({}));m.textContent=r.ok?'הצלחה! '+JSON.stringify(j.counts):'שגיאה: '+(j.error||r.status)}catch(e){m.textContent='שגיאה: '+e.message}}</script>`);
 });
-app.post('/api/restore', express.raw({ type: '*/*', limit: '200mb' }), wrap((req, res) => {
+const restoreGate = (req, res, next) => {
+  const tok = process.env.RESTORE_TOKEN, given = String(req.get('x-restore-token') || '');
+  if (!tok || given.length !== tok.length || !crypto.timingSafeEqual(Buffer.from(given), Buffer.from(tok))) return res.status(403).json({ error: 'קוד שחזור שגוי' });
+  next();
+};
+app.post('/api/restore', restoreGate, express.raw({ type: '*/*', limit: '200mb' }), wrap((req, res) => {
   const tok = process.env.RESTORE_TOKEN;
   const given = String(req.get('x-restore-token') || '');
   if (!tok || given.length !== tok.length || !crypto.timingSafeEqual(Buffer.from(given), Buffer.from(tok))) fail(403, 'קוד שחזור שגוי');
@@ -846,7 +872,20 @@ app.get(['/', '/index.html', '/manifest.json', '/icon.svg', '/icon-192.png', '/i
 });
 app.use((req, res) => res.sendFile(webFile('index.html')));
 
-if (require.main === module) app.listen(PORT, () => console.log('DOR FIT listening on :' + PORT));
+// bad/oversized request bodies used to return Express's HTML error page; the app expects JSON
+app.use((err, req, res, next) => {
+  if (res.headersSent) return next(err);
+  const st = err.status || err.statusCode || 500;
+  if (st >= 500) console.error(err);
+  res.status(st).json({ error: st === 413 ? 'הקובץ גדול מדי' : st < 500 ? 'בקשה לא תקינה' : 'שגיאת שרת' });
+});
+if (require.main === module) {
+  app.listen(PORT, () => console.log('DOR FIT listening on :' + PORT));
+  process.on('unhandledRejection', e => console.error('[unhandled]', e));
+  // Railway sends SIGTERM on every redeploy: close the database cleanly so the last writes are flushed into the file
+  const bye = () => { try { db.close(); } catch (e) {} process.exit(0); };
+  process.on('SIGTERM', bye); process.on('SIGINT', bye);
+}
 
 // ---------- scheduled reminders (daily + periodic check-in) ----------
 const TZ = process.env.APP_TZ || 'Asia/Jerusalem';
