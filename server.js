@@ -85,7 +85,7 @@ const idsOk = (v, d = 0) => d > 8 ? true : Array.isArray(v) ? v.every(x => idsOk
 const fail = (status, msg, f) => { const e = new Error(msg); e.status = status; if (f) e.field = f; throw e; };
 
 const TF = ['water', 'ms', 'hist', 'cur', 'act', 'last', 'log', 'pr', 'chk', 'weights', 'checkin', 'lastDone', 'daily', 'day', 'reqs', 'steps', 'meas', 'cia', 'rtime', 'remOff', 'hs', 'rf']; // trainee-owned
-const CF = ['name', 'status', 'goal', 'block', 'coachNote', 'progs', 'plan', 'sgoal', 'cif', 'supp', 'cardio', 'phone', 'remT', 'sub', 'intk', 'cm'];                                                          // coach-owned
+const CF = ['name', 'status', 'goal', 'block', 'coachNote', 'progs', 'plan', 'sgoal', 'cif', 'supp', 'cardio', 'phone', 'remT', 'sub', 'intk', 'cm', 'cnAt'];                                                          // coach-owned
 const checks = {
   water: num, ms: arrMax(100), hist: objMax(5000), cur: objMax(500), act: objSmall, last: objSmall, log: arrMax(5000),
   pr: objMax(5000), chk: arrMax(2000), weights: arrMax(5000), checkin: objSmall, lastDone: objSmall, daily: objMax(5000), day: x => str(x, 12), reqs: arrMax(500), steps: x => num(x) && x >= 0 && x <= 200000, sgoal: x => num(x) && x >= 1000 && x <= 60000, cif: x => num(x) && x >= 0 && x <= 60, meas: x => Array.isArray(x) && x.length <= 400, cia: x => str(x, 12), rtime: x => str(x, 5) && /^([01]\d|2[0-3]):[0-5]\d$/.test(x), remOff: x => typeof x === 'boolean', supp: x => str(x, 4000), cardio: x => str(x, 4000), phone: x => str(x, 20), sub: x => obj(x) && JSON.stringify(x).length < 2000, remT: x => str(x, 5) && (x === '' || /^\d\d:\d\d$/.test(x)),
@@ -94,7 +94,7 @@ const checks = {
   intk: x => x === null || (obj(x) && Object.keys(x).length <= 24 && Object.values(x).every(v => typeof v === 'string' && v.length <= 700)),
   hs: x => x === null || (obj(x) && str(x.d, 12) && num(x.h) && x.h >= 0 && x.h <= 24),
   name: x => str(x, 80) && x.trim().length > 0, status: x => ['פעיל', 'מושהה', 'ארכיון'].includes(x), goal: x => num(x) && x >= 500 && x <= 10000,
-  block: x => obj(x) && str(x.n, 60) && num(x.w) && num(x.of), coachNote: x => str(x, 2000), progs: x => Array.isArray(x) && x.every(i => str(i, 40)), plan: x => x === null || str(x, 40)
+  block: x => obj(x) && str(x.n, 60) && num(x.w) && num(x.of), coachNote: x => str(x, 2000), cnAt: num, progs: x => Array.isArray(x) && x.every(i => str(i, 40)), plan: x => x === null || str(x, 40)
 };
 // strip angle brackets from every string (and key) a client sends, so stored text can never become markup in another user's screen
 const clean = (v, d = 0) => {
