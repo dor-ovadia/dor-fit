@@ -12,3 +12,4 @@ data
 build_*.py
 off_israel.py
 *-foods.json
+test

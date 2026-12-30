@@ -13,7 +13,56 @@ create table if not exists users(id text primary key, username text unique not n
 create table if not exists docs(id text primary key, type text not null, owner text, data text not null);
 create table if not exists sessions(token text primary key, user_id text not null, exp integer not null);
 create index if not exists docs_owner on docs(owner);
+create table if not exists kv(k text primary key, v text not null);
+create table if not exists revs(k text primary key, r integer not null);
+create table if not exists seen(id text primary key, ts integer not null);
+create trigger if not exists rev_ui after insert on users begin
+  insert into revs(k,r) values('*',1) on conflict(k) do update set r=r+1;
+  insert into revs(k,r) select 'u:'||new.id, r from revs where k='*' on conflict(k) do update set r=excluded.r; end;
+create trigger if not exists rev_uu after update of data,username,role on users begin
+  insert into revs(k,r) values('*',1) on conflict(k) do update set r=r+1;
+  insert into revs(k,r) select 'u:'||new.id, r from revs where k='*' on conflict(k) do update set r=excluded.r; end;
+create trigger if not exists rev_ud after delete on users begin
+  insert into revs(k,r) values('*',1) on conflict(k) do update set r=r+1;
+  delete from revs where k='u:'||old.id; end;
 `);
+
+/* ---------- change tracking: every write raises a revision number, so a device asks only for what changed since its last visit ---------- */
+const revOf = k => (db.prepare('select r from revs where k=?').get(k) || { r: 0 }).r;
+const bumpLib = () => { db.prepare("insert into revs(k,r) values('*',1) on conflict(k) do update set r=r+1").run(); db.prepare("insert into revs(k,r) values('lib',?) on conflict(k) do update set r=excluded.r").run(revOf('*')); };
+const epoch = fresh => { const x = !fresh && db.prepare("select v from kv where k='epoch'").get(); if (x) return x.v; const v = crypto.randomBytes(6).toString('hex'); db.prepare("insert into kv(k,v) values('epoch',?) on conflict(k) do update set v=excluded.v").run(v); return v; };
+/*SYNC-CORE start (identical block in server.js and index.html)*/
+const SD=(()=>{const O=x=>!!x&&typeof x==='object'&&!Array.isArray(x),BAD=k=>k==='__proto__'||k==='constructor'||k==='prototype',has=(o,k)=>Object.prototype.hasOwnProperty.call(o,k)&&o[k]!==undefined;
+ const KF={i:x=>O(x)&&typeof x.id==='string'&&x.id?x.id:null,t:x=>O(x)&&typeof x.date==='number'?String(x.date):null,d:x=>O(x)&&typeof x.d==='string'&&x.d?x.d:null,w:x=>Array.isArray(x)&&/^\d\d\.\d\d/.test(x[0])?x[0]:null};
+ const scheme=(a,b)=>{const all=a.concat(b);if(!all.length)return null;for(const k in KF)if(all.every(x=>KF[k](x)!==null))return k;return all.every(O)?'n':null};
+ const keys=(a,k)=>{const c=new Map();return a.map((x,i)=>{if(k==='n')return '#'+i;const v=KF[k](x);if(v===null)return null;const n=(c.get(v)||0)+1;c.set(v,n);return v+'#'+n})};
+ function diff(a,b){if(a===b)return null;
+  if(O(a)&&O(b)){const o={},x=[];let n=0;for(const k of Object.keys(b)){if(BAD(k)||b[k]===undefined)continue;const p=has(a,k)?diff(a[k],b[k]):{s:b[k]};if(p){o[k]=p;n++}}for(const k of Object.keys(a))if(!BAD(k)&&a[k]!==undefined&&!has(b,k))x.push(k);if(!n&&!x.length)return null;return x.length?{o,x}:{o}}
+  if(Array.isArray(a)&&Array.isArray(b)){const j=JSON.stringify(a)===JSON.stringify(b);if(j)return null;const k=scheme(a,b);if(!k||!b.length&&a.length<2)return {s:b};
+   const ka=keys(a,k),kb=keys(b,k),A=new Map(ka.map((x,i)=>[x,a[i]])),B=new Set(kb),p={k,m:{},r:[],n:[]};let tail=true;const last=new Set();for(let i=kb.length-1;i>=0&&tail;i--){if(A.has(kb[i]))tail=false;else last.add(kb[i])}
+   kb.forEach((x,i)=>{if(!A.has(x))p.n.push([x,b[i],last.has(x)?1:i?kb[i-1]:0]);else{const q=diff(A.get(x),b[i]);if(q)p.m[x]=q}});ka.forEach(x=>{if(!B.has(x))p.r.push(x)});
+   const ca=ka.filter(x=>B.has(x)),cb=kb.filter(x=>A.has(x));if(ca.some((x,i)=>x!==cb[i]))p.q=kb;
+   if(k==='t'&&b.every((x,i)=>!i||b[i-1].date<=x.date))p.a=1;return p}
+  return {s:b}}
+ function apply(c,p,d=0){if(!O(p)||d>24)return c;if('s' in p)return p.s;
+  if(p.o){if(!O(c))return c;const r={...c};for(const k of Array.isArray(p.x)?p.x:[])delete r[k];for(const k of Object.keys(p.o)){if(BAD(k)||!O(p.o[k]))continue;if('s' in p.o[k])r[k]=p.o[k].s;else if(has(r,k))r[k]=apply(r[k],p.o[k],d+1)}return r}
+  if(p.k){if(p.k!=='n'&&!KF[p.k])return c;const src=Array.isArray(c)?c:[],ks=keys(src,p.k),rm=new Set(p.r||[]);let L=src.map((v,i)=>[ks[i],v]).filter(e=>e[0]===null||!rm.has(e[0]));
+   L.forEach(e=>{if(e[0]!==null&&O(p.m)&&Object.prototype.hasOwnProperty.call(p.m,e[0]))e[1]=apply(e[1],p.m[e[0]],d+1)});
+   for(const e of Array.isArray(p.n)?p.n:[]){if(!Array.isArray(e))continue;const [x,v,at]=e,i=p.k==='n'?-1:L.findIndex(y=>y[0]===x);if(i>=0){L[i][1]=v;continue}let j=L.length;if(at===0)j=0;else if(at!==1){const z=L.findIndex(y=>y[0]===at);if(z>=0)j=z+1}L.splice(j,0,[x,v])}
+   if(Array.isArray(p.q)){const M=new Map(L.filter(e=>e[0]!==null).map(e=>[e[0],e])),Q=new Set(p.q),head=[],aft=new Map();let pr=null;for(const e of L){if(e[0]!==null&&Q.has(e[0]))pr=e[0];else if(pr===null)head.push(e);else(aft.get(pr)||aft.set(pr,[]).get(pr)).push(e)}L=head;for(const x of p.q)if(M.has(x)){L.push(M.get(x));for(const e of aft.get(x)||[])L.push(e)}}
+   if(p.a&&p.k==='t'&&src.every((x,i)=>!i||src[i-1].date<=x.date))L=L.map((e,i)=>[e,i]).sort((a,b)=>a[0][1].date-b[0][1].date||a[1]-b[1]).map(e=>e[0]);
+   return L.map(e=>e[1])}
+  return c}
+ return {diff,apply}})();
+/*SYNC-CORE end*/
+
+// a session token is stored only as a fingerprint, so a copy of the database cannot be used to log in
+const tokH = t => crypto.createHash('sha256').update(String(t)).digest('hex');
+if (!db.prepare("select 1 from kv where k='sess_h'").get()) db.transaction(() => {
+  const up = db.prepare('update sessions set token=? where token=?');
+  db.prepare('select token from sessions').all().forEach(x => up.run(tokH(x.token), x.token));
+  db.prepare("insert into kv(k,v) values('sess_h','1')").run();
+})();
 
 /* ---------- helpers ---------- */
 const rid = (n = 8) => crypto.randomBytes(n).toString('hex').slice(0, n);
@@ -33,13 +82,13 @@ const ID_RE = /^[A-Za-z0-9_.:-]{1,40}$/;
 const safeId = x => typeof x === 'string' && ID_RE.test(x);
 // every string "id" anywhere inside a document (days, exercises, meals...) must be a safe id
 const idsOk = (v, d = 0) => d > 8 ? true : Array.isArray(v) ? v.every(x => idsOk(x, d + 1)) : obj(v) ? Object.keys(v).every(k => (k !== 'id' || typeof v[k] !== 'string' || ID_RE.test(v[k])) && idsOk(v[k], d + 1)) : true;
-const fail = (status, msg) => { const e = new Error(msg); e.status = status; throw e; };
+const fail = (status, msg, f) => { const e = new Error(msg); e.status = status; if (f) e.field = f; throw e; };
 
 const TF = ['water', 'ms', 'hist', 'cur', 'act', 'last', 'log', 'pr', 'chk', 'weights', 'checkin', 'lastDone', 'daily', 'day', 'reqs', 'steps', 'meas', 'cia', 'rtime', 'remOff', 'hs', 'rf']; // trainee-owned
 const CF = ['name', 'status', 'goal', 'block', 'coachNote', 'progs', 'plan', 'sgoal', 'cif', 'supp', 'cardio', 'phone', 'remT', 'sub', 'intk', 'cm'];                                                          // coach-owned
 const checks = {
   water: num, ms: arrMax(100), hist: objMax(5000), cur: objMax(500), act: objSmall, last: objSmall, log: arrMax(5000),
-  pr: objMax(5000), chk: arrMax(2000), weights: arrMax(5000), checkin: objSmall, lastDone: objSmall, daily: objMax(5000), day: x => str(x, 12), reqs: arrMax(500), steps: x => num(x) && x >= 0 && x <= 200000, sgoal: x => num(x) && x >= 1000 && x <= 60000, cif: x => num(x) && x >= 0 && x <= 60, meas: x => Array.isArray(x) && x.length <= 400, cia: x => str(x, 12), rtime: x => str(x, 5) && /^\d\d:\d\d$/.test(x), remOff: x => typeof x === 'boolean', supp: x => str(x, 4000), cardio: x => str(x, 4000), phone: x => str(x, 20), sub: x => obj(x) && JSON.stringify(x).length < 2000, remT: x => str(x, 5) && (x === '' || /^\d\d:\d\d$/.test(x)),
+  pr: objMax(5000), chk: arrMax(2000), weights: arrMax(5000), checkin: objSmall, lastDone: objSmall, daily: objMax(5000), day: x => str(x, 12), reqs: arrMax(500), steps: x => num(x) && x >= 0 && x <= 200000, sgoal: x => num(x) && x >= 1000 && x <= 60000, cif: x => num(x) && x >= 0 && x <= 60, meas: x => Array.isArray(x) && x.length <= 400, cia: x => str(x, 12), rtime: x => str(x, 5) && /^([01]\d|2[0-3]):[0-5]\d$/.test(x), remOff: x => typeof x === 'boolean', supp: x => str(x, 4000), cardio: x => str(x, 4000), phone: x => str(x, 20), sub: x => obj(x) && JSON.stringify(x).length < 2000, remT: x => str(x, 5) && (x === '' || /^\d\d:\d\d$/.test(x)),
   rf: x => Array.isArray(x) && x.length <= 60,
   cm: x => Array.isArray(x) && x.length <= 400 && x.every(e => obj(e) && str(e.d, 12) && JSON.stringify(e).length < 2000),
   intk: x => x === null || (obj(x) && Object.keys(x).length <= 24 && Object.values(x).every(v => typeof v === 'string' && v.length <= 700)),
@@ -55,11 +104,31 @@ const clean = (v, d = 0) => {
   if (v && typeof v === 'object') { const o = {}; for (const k of Object.keys(v)) { if (k === '__proto__') continue; o[k.replace(/[<>]/g, '')] = clean(v[k], d + 1); } return o; }
   return v;
 };
-function pick(src, fields) {
+// the inner structure of what a trainee sends. A malformed row used to break the coach's whole screen
+const flat = x => obj(x) && Object.values(x).every(v => v === null || typeof v !== 'object'), all = f => x => Array.isArray(x) && x.every(f), vals = f => x => obj(x) && Object.values(x).every(f);
+const recOk = x => obj(x) && num(x.date) && (x.items === undefined || all(i => obj(i) && (i.sets === undefined || all(Array.isArray)(i.sets)))(x.items)) && (x.prs === undefined || all(flat)(x.prs)) && ['vol', 'mins', 'rpe'].every(k => x[k] === undefined || x[k] === null || num(x[k])) && ['name', 'note'].every(k => x[k] === undefined || typeof x[k] === 'string');
+const shape = {
+  water: x => x >= 0 && x <= 50000, ms: all(obj), hist: vals(vals(Array.isArray)), cur: vals(vals(x => obj(x) && all(obj)(x.sets))), act: x => x === null || (obj(x) && typeof x.pid === 'string' && typeof x.did === 'string'),
+  last: x => x === null || recOk(x), log: all(recOk), pr: vals(x => obj(x) && num(x.maxW)), chk: all(obj), weights: all(x => Array.isArray(x) && str(x[0], 12) && num(x[1])),
+  checkin: x => x === null || flat(x), lastDone: x => x === null || flat(x), daily: vals(obj), reqs: all(x => obj(x) && typeof x.id === 'string'), meas: all(x => obj(x) && str(x.d, 12)), rf: all(obj), day: x => /^(\d{4}-\d\d-\d\d)?$/.test(x)
+};
+function pick(src, fields, old) {
   const out = {};
-  for (const k of fields) if (src[k] !== undefined) { if (!checks[k](src[k])) fail(400, 'ערך לא תקין: ' + k); out[k] = clean(src[k]); }
+  for (const k of fields) if (src[k] !== undefined) {
+    // an odd value that was already stored before this rule existed must not block new saves
+    if (!checks[k](src[k]) || (shape[k] && !shape[k](src[k]) && !(old && old[k] !== undefined && !shape[k](old[k])))) fail(400, 'ערך לא תקין: ' + k, k);
+    out[k] = clean(src[k]);
+  }
   return out;
 }
+// a device sends only what it changed ({p: changes, pid: unique id}); the change is applied on top of what is stored now, so two devices never erase each other
+function patchBody(cur, fields, p) {
+  const base = {}; for (const k of fields) if (cur[k] !== undefined) base[k] = cur[k];
+  const next = SD.apply(base, p), touched = new Set([...(obj(p.o) ? Object.keys(p.o) : []), ...(Array.isArray(p.x) ? p.x : [])].filter(k => fields.includes(k)));
+  const body = {}, gone = []; for (const k of touched) if (next[k] === undefined) gone.push(k); else body[k] = next[k];
+  return { body, gone };
+}
+const wasSeen = pid => typeof pid === 'string' && /^[A-Za-z0-9-]{8,60}$/.test(pid) && db.prepare('insert or ignore into seen(id,ts) values(?,?)').run(pid, Date.now()).changes === 0;
 const outUser = r => ({ id: r.id, user: r.username, role: r.role === 'coach' ? 'c' : 't', ...J(r.data) });
 
 /* ---------- starter templates + coach bootstrap ---------- */
@@ -129,22 +198,23 @@ app.use((req, res, next) => {
     'Content-Security-Policy': "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; img-src 'self' data: https://cdn.jsdelivr.net https://raw.githubusercontent.com; connect-src 'self'; frame-ancestors 'none'"
   });
   if (PROD && req.headers['x-forwarded-proto'] === 'http') return res.redirect(301, 'https://' + req.headers.host + req.url);
+  if (PROD) res.set('Strict-Transport-Security', 'max-age=15552000');
   next();
 });
 const cookies = req => Object.fromEntries((req.headers.cookie || '').split(';').map(c => c.trim().split('=')).filter(a => a[0]).map(a => [a[0], decodeURIComponent(a.slice(1).join('='))]));
 const setCookie = (res, token, maxAge) => res.append('Set-Cookie', `sid=${token}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${maxAge}${PROD ? '; Secure' : ''}`);
-const wrap = fn => (req, res) => { const h = e => { if (!e.status) console.error(e); if (!res.headersSent) res.status(e.status || 500).json({ error: e.status ? e.message : 'שגיאת שרת' }); }; try { const r = fn(req, res); if (r && r.catch) r.catch(h); } catch (e) { h(e); } };
+const wrap = fn => (req, res) => { const h = e => { if (!e.status) console.error(e); if (!res.headersSent) res.status(e.status || 500).json({ error: e.status ? e.message : 'שגיאת שרת', ...(e.field ? { f: e.field } : {}) }); }; try { const r = fn(req, res); if (r && r.catch) r.catch(h); } catch (e) { h(e); } };
 
 app.use('/api', (req, res, next) => {
   if (req.method !== 'GET' && req.headers['x-app'] !== '1' && !req.path.startsWith('/h/')) return res.status(403).json({ error: 'forbidden' });
   const sid = cookies(req).sid;
   if (sid) {
-    const s = db.prepare('select s.exp,u.* from sessions s join users u on u.id=s.user_id where s.token=?').get(sid);
-    if (s && s.exp > Date.now()) { req.user = s; req.sid = sid; } else if (s) db.prepare('delete from sessions where token=?').run(sid);
+    const s = db.prepare('select s.exp,u.* from sessions s join users u on u.id=s.user_id where s.token=?').get(tokH(sid));
+    if (s && s.exp > Date.now()) { req.user = s; req.sid = tokH(sid); } else if (s) db.prepare('delete from sessions where token=?').run(tokH(sid));
   }
   next();
 });
-const auth = (req, role) => { if (!req.user) fail(401, 'לא מחובר'); if (role && req.user.role !== role) fail(403, 'אין הרשאה'); };
+const auth = (req, role) => { if (!req.user) fail(401, 'לא מחובר'); if (req.body && typeof req.body.who === 'string' && req.body.who !== req.user.id) fail(409, 'השינוי שייך לחשבון אחר', 'who'); if (role && req.user.role !== role) fail(403, 'אין הרשאה'); };
 
 const tries = new Map(), TRY_WIN = 10 * 60e3;
 // failed-login counter for a key (an IP, or "u:<username>"); the counter restarts 10 minutes after its first failure
@@ -153,25 +223,27 @@ setInterval(() => {
   const now = Date.now();
   for (const [k, t] of tries) if (now - t.t > TRY_WIN) tries.delete(k);
   db.prepare('delete from sessions where exp<?').run(now);
+  db.prepare('delete from seen where ts<?').run(now - 30 * 864e5);
 }, 10 * 60e3).unref();
+const NOPASS = hash(crypto.randomBytes(12).toString('hex')); // checked when the username does not exist, so the answer takes the same time
 app.post('/api/login', wrap((req, res) => {
   const { user, pass } = req.body || {};
   const ip = req.ip, uk = typeof user === 'string' ? 'u:' + user.trim().toLowerCase().slice(0, 64) : null;
   const t = tryOf(ip), ut = uk ? tryOf(uk) : null;
   if (t.n >= 10 || (ut && ut.n >= 30)) fail(429, 'יותר מדי ניסיונות');
   const u = typeof user === 'string' && typeof pass === 'string' ? db.prepare('select * from users where username=?').get(user.trim().toLowerCase()) : null;
-  const ok = u && verify(pass, u.pass) && J(u.data).status !== 'ארכיון';
+  const good = verify(typeof pass === 'string' ? pass.slice(0, 200) : '', u ? u.pass : NOPASS), ok = u && good && J(u.data).status !== 'ארכיון';
   if (!ok) { t.n++; if (ut) ut.n++; fail(401, 'שם משתמש או סיסמה שגויים'); }
   tries.delete(ip); if (uk) tries.delete(uk);
   const token = crypto.randomBytes(32).toString('hex'), days = 30;
-  db.prepare('insert into sessions(token,user_id,exp) values(?,?,?)').run(token, u.id, Date.now() + days * 864e5);
+  db.prepare('insert into sessions(token,user_id,exp) values(?,?,?)').run(tokH(token), u.id, Date.now() + days * 864e5);
   db.prepare('delete from sessions where exp<?').run(Date.now());
   setCookie(res, token, days * 86400);
   res.json({ ok: true });
 }));
 app.post('/api/logout', wrap((req, res) => { if (req.sid) db.prepare('delete from sessions where token=?').run(req.sid); setCookie(res, '', 0); res.json({ ok: true }); }));
 
-const docs = type => db.prepare('select data from docs where type=?').all(type).map(r => J(r.data));
+const docs = type => db.prepare('select data from docs where type=? order by rowid').all(type).map(r => J(r.data));
 const MSG_DEF = [['מה המצב', 'היי {שם}, מה המצב אלוף? 💪'], ['לא התאמן', 'היי {שם}, מה המצב אלוף? 💪 שמתי לב שלא התאמנת כמה ימים. הכול טוב?'], ['המנוי מסתיים', 'היי {שם}, המנוי שלך מסתיים בקרוב, בוא נדבר על ההמשך 🙂'], ['תזונה', 'היי {שם}, איך הולכת התזונה השבוע? אל תשכח לסמן ארוחות באפליקציה 🍽️'], ['מדידות', 'היי {שם}, הגיע הזמן למדידות הבאות. אפשר למלא באפליקציה 📏'], ['עידוד', 'כל הכבוד {שם}! אימון מצוין, ממשיכים 🔥']];
 function seedMsgs() {
   db.exec("create table if not exists kv(k text primary key, v text not null)");
@@ -241,16 +313,45 @@ app.get('/api/rcp/:id/img', wrap((req, res) => {
 }));
 app.get('/api/state', wrap((req, res) => {
   auth(req);
-  if (req.user.role === 'coach') return res.json({ me: req.user.id, users: db.prepare('select * from users').all().map(outUser), progs: docs('prog'), plans: docs('plan'), exs: docs('ex'), foods: docs('food'), msgs: (seedMsgs(), docs('msg')), rcps: (seedRcps(), docs('rcp')) });
-  const mine = db.prepare('select * from docs where owner=?').all(req.user.id).map(r => ({ type: r.type, d: J(r.data) }));
-  res.json({ me: req.user.id, users: [(({ sub, pays, ...o }) => o)(outUser(req.user))], progs: mine.filter(x => x.type === 'prog').map(x => x.d), plans: mine.filter(x => x.type === 'plan').map(x => x.d), exs: docs('ex'), foods: docs('food'), rcps: (seedRcps(), docs('rcp')).filter(d => d.pub) });
+  const coach = req.user.role === 'coach', me = req.user.id;
+  if (coach) seedMsgs();
+  seedRcps();
+  const rev = revOf('*'), ep = epoch(), since = Number(req.query.since), part = req.query.ep === ep && Number.isInteger(since) && since > 0 && since <= rev;
+  if (part && since === rev) return res.json({ me, rev, ep, part: 1 });
+  const lib = !part || revOf('lib') > since, L = {};
+  if (coach) {
+    const rows = part ? db.prepare("select u.* from users u join revs r on r.k='u:'||u.id where r.r>? order by u.rowid").all(since) : db.prepare('select * from users order by rowid').all();
+    if (lib) Object.assign(L, { progs: docs('prog'), plans: docs('plan'), exs: docs('ex'), foods: docs('food'), msgs: docs('msg'), rcps: docs('rcp') });
+    return res.json({ me, rev, ep, ...(part ? { part: 1 } : {}), ids: db.prepare('select id from users').all().map(r => r.id), users: rows.map(outUser), ...L });
+  }
+  if (lib) {
+    const mine = db.prepare('select * from docs where owner=? order by rowid').all(me).map(r => ({ type: r.type, d: J(r.data) }));
+    Object.assign(L, { progs: mine.filter(x => x.type === 'prog').map(x => x.d), plans: mine.filter(x => x.type === 'plan').map(x => x.d), exs: docs('ex'), foods: docs('food'), rcps: docs('rcp').filter(d => d.pub) });
+  }
+  res.json({ me, rev, ep, ...(part ? { part: 1 } : {}), users: !part || revOf('u:' + me) > since ? [(({ sub, pays, ...o }) => o)(outUser(req.user))] : [], ...L });
 }));
 
+// a full snapshot from an app page that was open before this version: keep rows that other devices added meanwhile
+function keepRows(old, b) {
+  if (Object.keys(b).length < 10) return b;
+  const add = (k, id) => { if (Array.isArray(old[k]) && Array.isArray(b[k])) { const h = new Set(b[k].map(id)); const miss = old[k].filter(x => x && !h.has(id(x))); if (miss.length) b[k] = miss.concat(b[k]); } };
+  add('log', x => x && x.date); add('weights', x => x && x[0]); add('meas', x => x && x.d);
+  if (Array.isArray(b.log)) b.log.sort((x, y) => (x && x.date || 0) - (y && y.date || 0));
+  for (const k of ['daily', 'hist', 'pr']) if (obj(old[k]) && obj(b[k])) b[k] = { ...old[k], ...b[k] };
+  return b;
+}
 app.put('/api/me', wrap((req, res) => {
   auth(req, 'trainee');
-  const data = { ...J(req.user.data), ...pick(req.body || {}, TF) }, json = JSON.stringify(data);
-  if (json.length > USER_MAX_BYTES) fail(413, 'הנתונים גדולים מדי');
-  db.prepare('update users set data=? where id=?').run(json, req.user.id);
+  const b = req.body || {};
+  db.transaction(() => {
+    const old = J(db.prepare('select data from users where id=?').get(req.user.id).data);
+    let body = b, gone = [];
+    if (obj(b.p)) { if (wasSeen(b.pid)) return; ({ body, gone } = patchBody(old, TF, b.p)); } else body = keepRows(old, { ...b });
+    const data = { ...old, ...pick(body, TF, old) }; gone.forEach(k => delete data[k]);
+    const json = JSON.stringify(data);
+    if (json.length > USER_MAX_BYTES) fail(413, 'הנתונים גדולים מדי');
+    db.prepare('update users set data=? where id=?').run(json, req.user.id);
+  })();
   res.json({ ok: true });
 }));
 
@@ -307,27 +408,32 @@ app.post('/api/users', wrap((req, res) => {
   if (db.prepare('select 1 from users where username=?').get(uname)) fail(409, 'שם המשתמש תפוס');
   const id = 'u' + rid(8), tpl = docs('plan').find(p => !p.owner);
   let plan = null;
-  if (tpl) { plan = { ...JSON.parse(JSON.stringify(tpl)), id: 'p' + rid(8), owner: id, name: tpl.name + ' – ' + name.trim() }; db.prepare('insert into docs(id,type,owner,data) values(?,?,?,?)').run(plan.id, 'plan', id, JSON.stringify(plan)); }
+  if (tpl) { plan = { ...JSON.parse(JSON.stringify(tpl)), id: 'p' + rid(8), owner: id, name: tpl.name + ' – ' + name.trim() }; db.prepare('insert into docs(id,type,owner,data) values(?,?,?,?)').run(plan.id, 'plan', id, JSON.stringify(plan)); bumpLib(); }
   const data = { name: name.trim(), status: 'פעיל', water: 0, goal: 3000, progs: [], plan: plan && plan.id, ms: [], hist: {}, cur: {}, act: null, last: null, log: [], pr: {}, chk: [], weights: [], checkin: null, lastDone: null, daily: {}, day: '', reqs: [], coachNote: 'ברוכים הבאים! התוכנית שלך מחכה בלשונית אימון.', block: { n: 'התחלה', w: 1, of: 6 }, created: Date.now() };
   db.prepare('insert into users(id,username,pass,role,data) values(?,?,?,?,?)').run(id, uname, hash(pass), 'trainee', JSON.stringify(data));
   res.json({ user: outUser(db.prepare('select * from users where id=?').get(id)), plans: plan ? [plan] : [] });
 }));
 app.put('/api/users/:id', wrap((req, res) => {
   auth(req, 'coach');
-  const row = db.prepare("select * from users where id=? and role='trainee'").get(req.params.id);
-  if (!row) fail(404, 'מתאמן לא נמצא');
-  const body = req.body || {}, old = J(row.data), upd = pick(body, CF);
-  if (body.user !== undefined) {
-    const uname = String(body.user).trim().toLowerCase();
-    if (!USERNAME.test(uname)) fail(400, 'שם משתמש לא תקין');
-    if (db.prepare('select 1 from users where username=? and id<>?').get(uname, row.id)) fail(409, 'שם המשתמש תפוס');
-    db.prepare('update users set username=? where id=?').run(uname, row.id);
-  }
-  const data = { ...old, ...upd };
-  if (upd.plan !== undefined && upd.plan !== old.plan) data.ms = [];
-  if (upd.progs !== undefined && JSON.stringify(upd.progs) !== JSON.stringify(old.progs)) data.act = null;
-  db.prepare('update users set data=? where id=?').run(JSON.stringify(data), row.id);
-  if (upd.status === 'ארכיון') db.prepare('delete from sessions where user_id=?').run(row.id);
+  db.transaction(() => {
+    const row = db.prepare("select * from users where id=? and role='trainee'").get(req.params.id);
+    if (!row) fail(404, 'מתאמן לא נמצא');
+    const b = req.body || {}, old = J(row.data);
+    let body = b, gone = [];
+    if (obj(b.p)) { if (wasSeen(b.pid)) return; ({ body, gone } = patchBody({ ...old, user: row.username }, ['user', ...CF], b.p)); }
+    const upd = pick(body, CF);
+    if (body.user !== undefined) {
+      const uname = String(body.user).trim().toLowerCase();
+      if (!USERNAME.test(uname)) fail(400, 'שם משתמש לא תקין', 'user');
+      if (db.prepare('select 1 from users where username=? and id<>?').get(uname, row.id)) fail(409, 'שם המשתמש תפוס', 'user');
+      if (uname !== row.username) db.prepare('update users set username=? where id=?').run(uname, row.id);
+    }
+    const data = { ...old, ...upd }; gone.filter(k => !['name', 'status', 'progs', 'user'].includes(k)).forEach(k => delete data[k]);
+    if (upd.plan !== undefined && upd.plan !== old.plan) data.ms = [];
+    if (upd.progs !== undefined && JSON.stringify(upd.progs) !== JSON.stringify(old.progs)) data.act = null;
+    db.prepare('update users set data=? where id=?').run(JSON.stringify(data), row.id);
+    if (upd.status === 'ארכיון') db.prepare('delete from sessions where user_id=?').run(row.id);
+  })();
   res.json({ ok: true });
 }));
 app.post('/api/users/:id/password', wrap((req, res) => {
@@ -348,13 +454,27 @@ app.delete('/api/users/:id', wrap((req, res) => {
   db.transaction(() => {
     for (const t of ['sessions', 'push_subs', 'photos', 'push_log']) db.prepare('delete from ' + t + ' where user_id=?').run(row.id);
     db.prepare('delete from docs where owner=?').run(row.id);
+    db.prepare('delete from kv where k in (?,?)').run('htok:' + row.id, 'aiu:' + row.id);
+    bumpLib();
     db.prepare('delete from users where id=?').run(row.id);
   })();
   res.json({ ok: true });
 }));
+const LIB = { progs: 'prog', plans: 'plan', exs: 'ex', foods: 'food', msgs: 'msg', rcps: 'rcp' };
 app.put('/api/library', wrap((req, res) => {
   auth(req, 'coach');
-  const { progs, plans, exs, foods, msgs, rcps } = req.body || {};
+  const b = req.body || {};
+  db.transaction(() => {
+    if (!obj(b.p)) return saveLib(b);
+    if (wasSeen(b.pid)) return;
+    const cur = {}; for (const k in LIB) cur[k] = docs(LIB[k]);
+    saveLib(SD.apply(cur, b.p), new Set(Object.keys(obj(b.p.o) ? b.p.o : {})));
+  })();
+  res.json({ ok: true });
+}));
+function saveLib(src, only) {
+  const g = k => only && !only.has(k) && k !== 'progs' && k !== 'plans' ? undefined : src[k];
+  const progs = src.progs, plans = src.plans, exs = g('exs'), foods = g('foods'), msgs = g('msgs'), rcps = g('rcps');
   const valid = (a, key) => Array.isArray(a) && a.length < 1000 && a.every(d => obj(d) && safeId(d.id) && idsOk(d) && str(d.name, 120) && Array.isArray(d[key]));
   if (!valid(progs, 'days') || !valid(plans, 'meals')) fail(400, 'נתונים לא תקינים');
   let cleanEx = null;
@@ -390,19 +510,21 @@ app.put('/api/library', wrap((req, res) => {
     db.prepare("delete from docs where type in ('prog','plan')").run();
     progs.forEach(d => ins.run(d.id, 'prog', d.owner || null, JSON.stringify(d)));
     plans.forEach(d => ins.run(d.id, 'plan', d.owner || null, JSON.stringify(d)));
+    bumpLib();
   })();
-  res.json({ ok: true });
-}));
+}
 
 // ---------- daily automatic DB snapshot ----------
 const BK_DIR = process.env.BACKUP_DIR || path.join(path.dirname(DB_PATH), 'backups'), BK_KEEP = Math.max(1, Number(process.env.BACKUP_KEEP) || 14);
 let bkBusy = false;
+// every copy that leaves the live database is written without the logged-in sessions
+async function copyDb(to) { await db.backup(to); const c = new Database(to); try { c.pragma('journal_mode = DELETE'); c.exec('delete from sessions; delete from seen'); c.exec('vacuum'); } finally { c.close(); } }
 async function autoBackup(why) {
   if (bkBusy) return; bkBusy = true;
   try {
     fs.mkdirSync(BK_DIR, { recursive: true });
     const day = new Date().toLocaleDateString('sv-SE', { timeZone: 'Asia/Jerusalem' }), file = path.join(BK_DIR, 'app-' + day + '.db'), tmp = file + '.tmp';
-    await db.backup(tmp);
+    await copyDb(tmp);
     fs.renameSync(tmp, file);
     db.prepare("insert into kv(k,v) values('last_backup',?) on conflict(k) do update set v=excluded.v").run(String(Date.now()));
     const all = fs.readdirSync(BK_DIR).filter(f => /^app-\d{4}-\d{2}-\d{2}\.db$/.test(f)).sort();
@@ -688,7 +810,7 @@ app.get('/api/photos/:id', wrap((req, res) => {
 app.get('/api/backup/db', wrap(async (req, res) => {
   auth(req, 'coach');
   const tmp = path.join(require('os').tmpdir(), 'dorfit-dl-' + Date.now() + '.db');
-  await db.backup(tmp);
+  await copyDb(tmp);
   res.download(tmp, 'dorfit-' + new Date().toLocaleDateString('sv-SE', { timeZone: 'Asia/Jerusalem' }) + '.db', () => { try { fs.unlinkSync(tmp); } catch (e) {} });
 }));
 /* ---------- Android app (TWA) link: hides the browser address bar inside the DOR FIT apk ---------- */
@@ -698,12 +820,16 @@ app.get('/.well-known/assetlinks.json', (req, res) => res.json([{ relation: ['de
 app.get('/restore', (req, res) => {
   res.set('Content-Type', 'text/html; charset=utf-8').send(`<!doctype html><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1"><title>שחזור</title><body dir=rtl style="font-family:sans-serif;background:#050a18;color:#fff;padding:24px;max-width:480px;margin:auto"><h2>שחזור מגיבוי</h2>${process.env.RESTORE_TOKEN ? '' : '<p style="color:#f66">השחזור כבוי (אין RESTORE_TOKEN בשרת)</p>'}<p>קוד שחזור:</p><input id=t style="width:100%;padding:12px;font-size:16px"><p>קובץ גיבוי (.db):</p><input id=f type=file accept=".db" style="width:100%"><button id=b style="margin-top:20px;width:100%;padding:14px;font-size:18px;border:0;border-radius:12px;background:#4dd0ff">שחזר</button><p id=m></p><script>b.onclick=async()=>{const x=f.files[0];if(!x){m.textContent='בחר קובץ';return}m.textContent='מעלה...';try{const r=await fetch('/api/restore',{method:'POST',headers:{'x-app':'1','x-restore-token':t.value.trim(),'Content-Type':'application/octet-stream'},body:x});const j=await r.json().catch(()=>({}));m.textContent=r.ok?'הצלחה! '+JSON.stringify(j.counts):'שגיאה: '+(j.error||r.status)}catch(e){m.textContent='שגיאה: '+e.message}}</script>`);
 });
+const rTries = new Map();
 const restoreGate = (req, res, next) => {
+  const now = Date.now(), t = rTries.get(req.ip); if (rTries.size > 5000) rTries.clear();
+  const n = t && now - t.t < TRY_WIN ? t : { n: 0, t: now }; rTries.set(req.ip, n);
+  if (n.n >= 10) return res.status(429).json({ error: 'יותר מדי ניסיונות. נסה שוב בעוד 10 דקות' });
   const tok = process.env.RESTORE_TOKEN, given = String(req.get('x-restore-token') || '');
-  if (!tok || given.length !== tok.length || !crypto.timingSafeEqual(Buffer.from(given), Buffer.from(tok))) return res.status(403).json({ error: 'קוד שחזור שגוי' });
+  if (!tok || given.length !== tok.length || !crypto.timingSafeEqual(Buffer.from(given), Buffer.from(tok))) { n.n++; return res.status(403).json({ error: 'קוד שחזור שגוי' }); }
   next();
 };
-app.post('/api/restore', restoreGate, express.raw({ type: '*/*', limit: '200mb' }), wrap((req, res) => {
+app.post('/api/restore', restoreGate, express.raw({ type: '*/*', limit: '200mb' }), wrap(async (req, res) => {
   const tok = process.env.RESTORE_TOKEN;
   const given = String(req.get('x-restore-token') || '');
   if (!tok || given.length !== tok.length || !crypto.timingSafeEqual(Buffer.from(given), Buffer.from(tok))) fail(403, 'קוד שחזור שגוי');
@@ -711,18 +837,24 @@ app.post('/api/restore', restoreGate, express.raw({ type: '*/*', limit: '200mb' 
   if (!Buffer.isBuffer(buf) || buf.length < 1024 || buf.slice(0, 15).toString() !== 'SQLite format 3') fail(400, 'זה לא קובץ גיבוי תקין');
   const tmp = path.join(require('os').tmpdir(), 'dorfit-restore-' + Date.now() + '.db');
   fs.writeFileSync(tmp, buf);
-  const counts = {};
+  const counts = {}; let safe = '';
   try {
     const chk = new Database(tmp, { readonly: true });
     const names = chk.prepare("select name from sqlite_master where type='table' and name not like 'sqlite_%'").all().map(r => r.name);
     if (!names.includes('users') || !names.includes('docs')) { chk.close(); fail(400, 'חסרות טבלאות בקובץ'); }
+    let whole = false; try { whole = chk.pragma('integrity_check', { simple: true }) === 'ok' && !!chk.prepare("select 1 from users where role='coach'").get(); } catch (e) {}
     chk.close();
+    if (!whole) fail(400, 'קובץ הגיבוי פגום או חסר בו חשבון המאמן');
+    // keep what is here now, so a wrong file can be undone
+    fs.mkdirSync(BK_DIR, { recursive: true }); safe = 'before-restore-' + new Date().toISOString().replace(/[:.]/g, '-') + '.db';
+    await copyDb(path.join(BK_DIR, safe));
+    fs.readdirSync(BK_DIR).filter(f => /^before-restore-.*\.db$/.test(f)).sort().slice(0, -5).forEach(f => { try { fs.unlinkSync(path.join(BK_DIR, f)); } catch (e) {} });
     db.exec("attach database '" + tmp.replace(/'/g, "''") + "' as bk");
     try {
       const mine = db.prepare("select name from main.sqlite_master where type='table' and name not like 'sqlite_%'").all().map(r => r.name);
       db.transaction(() => {
         for (const n of names) {
-          if (!mine.includes(n)) continue;
+          if (!mine.includes(n) || ['sessions', 'revs', 'seen'].includes(n)) continue;
           const cols = db.prepare(`pragma main.table_info("${n}")`).all().map(c => `"${c.name}"`);
           const bcols = new Set(db.prepare(`pragma bk.table_info("${n}")`).all().map(c => `"${c.name}"`));
           const use = cols.filter(c => bcols.has(c)).join(',');
@@ -730,11 +862,15 @@ app.post('/api/restore', restoreGate, express.raw({ type: '*/*', limit: '200mb' 
           db.exec(`insert into main."${n}"(${use}) select ${use} from bk."${n}"`);
           counts[n] = db.prepare(`select count(*) c from main."${n}"`).get().c;
         }
+        db.exec("delete from sessions; delete from seen; delete from revs where k<>'*'");
+        db.prepare("insert into kv(k,v) values('sess_h','1') on conflict(k) do update set v='1'").run();
+        db.prepare("insert into revs(k,r) select 'u:'||id, (select coalesce(max(r),1) from revs where k='*') from users where true on conflict(k) do update set r=excluded.r").run();
+        bumpLib(); epoch(true);
       })();
     } finally { db.exec('detach database bk'); }
   } finally { try { fs.unlinkSync(tmp); } catch (e) {} }
   console.log('[restore] done', JSON.stringify(counts));
-  res.json({ ok: true, counts });
+  res.json({ ok: true, counts, saved: safe });
 }));
 app.get('/api/export', wrap((req, res) => {
   auth(req, 'coach');
